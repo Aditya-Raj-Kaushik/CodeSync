@@ -1,62 +1,38 @@
-import { Editor, loader } from "@monaco-editor/react"
-import * as monaco from "monaco-editor"
-import { MonacoBinding } from "y-monaco"
-import { useState, useEffect } from "react"
-import * as Y from "yjs"
-import { SocketIOProvider } from "../providers/SocketIOProvider"
-
-loader.config({ monaco })
+import { useState } from "react"
+import Lobby from "../components/Lobby"
+import CodeEditor from "../components/CodeEditor"
 
 function App() {
-    const [editor, setEditor] = useState(null)
+    const [session, setSession] = useState(null)
 
-    useEffect(() => {
-        if (!editor) return
+    const handleJoin = (data) => {
+        const url = new URL(window.location.href)
 
-        const ydoc = new Y.Doc()
-        const yText = ydoc.getText("monaco")
+        url.searchParams.set("room", data.roomId)
 
-        const provider = new SocketIOProvider(
-            "http://localhost:3000",
-            "monaco",
-            ydoc
-        )
+        window.history.replaceState({}, "", url)
 
-        const binding = new MonacoBinding(
-            yText,
-            editor.getModel(),
-            new Set([editor])
-        )
+        setSession(data)
+    }
 
-        return () => {
-            binding.destroy()
-            provider.destroy()
-            ydoc.destroy()
-        }
-    }, [editor])
+    const handleLeave = () => {
+        const url = new URL(window.location.href)
 
-    return (
-        <main className="h-screen w-full bg-gray-950 flex gap-4 p-4">
-            <aside className="h-full w-1/4 bg-neutral-900 rounded-lg overflow-hidden">
-            </aside>
+        url.searchParams.delete("room")
 
-            <section className="h-full w-3/4 bg-neutral-800 rounded-lg overflow-hidden">
-                <Editor
-                    height="100%"
-                    defaultLanguage="javascript"
-                    theme="vs-dark"
-                    onMount={setEditor}
-                    options={{
-                        automaticLayout: true,
-                        fontSize: 15,
-                        minimap: {
-                            enabled: false
-                        },
-                        tabSize: 4
-                    }}
-                />
-            </section>
-        </main>
+        window.history.replaceState({}, "", url)
+
+        setSession(null)
+    }
+
+    return session ? (
+        <CodeEditor
+            key={session.roomId}
+            session={session}
+            onLeave={handleLeave}
+        />
+    ) : (
+        <Lobby onJoin={handleJoin} />
     )
 }
 
