@@ -1,30 +1,19 @@
-import { Editor, loader } from "@monaco-editor/react"
-import * as monaco from "monaco-editor"
-import { MonacoBinding } from "y-monaco"
 import { useState, useEffect } from "react"
 import * as Y from "yjs"
-import { Wifi, WifiOff } from "lucide-react"
+import { IndexeddbPersistence } from "y-indexeddb"
+import {
+    Wifi,
+    WifiOff,
+    FileCode2,
+    ShieldCheck,
+    LoaderCircle
+} from "lucide-react"
 import { SocketIOProvider } from "../providers/SocketIOProvider"
+import { FileSystem } from "../services/fileSystem.service"
+import { getLanguage } from "../utils/languages"
 import Sidebar from "./Sidebar"
-
-loader.config({ monaco })
-
-const languages = [
-    { id: "javascript", name: "JavaScript", file: "main.js" },
-    { id: "typescript", name: "TypeScript", file: "main.ts" },
-    { id: "python", name: "Python", file: "main.py" },
-    { id: "java", name: "Java", file: "Main.java" },
-    { id: "cpp", name: "C++", file: "main.cpp" },
-    { id: "c", name: "C", file: "main.c" },
-    { id: "csharp", name: "C#", file: "Program.cs" },
-    { id: "go", name: "Go", file: "main.go" },
-    { id: "rust", name: "Rust", file: "main.rs" },
-    { id: "html", name: "HTML", file: "index.html" },
-    { id: "css", name: "CSS", file: "style.css" },
-    { id: "sql", name: "SQL", file: "query.sql" },
-    { id: "json", name: "JSON", file: "data.json" },
-    { id: "plaintext", name: "Plain Text", file: "main.txt" }
-]
+import EditorTabs from "./EditorTabs"
+import CollaborativeEditor from "./CollaborativeEditor"
 
 const getUserColor = (id) => {
     const hue = (id * 137.508) % 360
@@ -33,79 +22,54 @@ const getUserColor = (id) => {
 }
 
 function CodeEditor({ session, onLeave }) {
-    const [editor, setEditor] = useState(null)
-    const [settings, setSettings] = useState(null)
-    const [language, setLanguage] = useState("javascript")
+    const [workspace, setWorkspace] = useState(null)
+    const [entries, setEntries] = useState([])
     const [participants, setParticipants] = useState([])
-    const [localClientId, setLocalClientId] = useState(null)
+    const [activeFile, setActiveFile] = useState(null)
+    const [openFiles, setOpenFiles] = useState([])
     const [connected, setConnected] = useState(false)
+    const [recoveryEnabled, setRecoveryEnabled] = useState(false)
 
     useEffect(() => {
-        if (!editor) return
-
         const ydoc = new Y.Doc()
-        const yText = ydoc.getText("monaco")
-        const ySettings = ydoc.getMap("settings")
+        const fileSystem = new FileSystem(ydoc)
 
         const provider = new SocketIOProvider(
-            import.meta.env.VITE_SERVER_URL || "http://localhost:3000",
+            import.meta.env.VITE_SERVER_URL ||
+                "http://localhost:3000",
             session.roomId,
             ydoc
         )
 
         const awareness = provider.awareness
-        const clientId = awareness.clientID
-
-        setLocalClientId(clientId)
-        setSettings(ySettings)
 
         awareness.setLocalStateField("user", {
             name: session.name,
-            color: getUserColor(clientId)
+            color: getUserColor(awareness.clientID)
         })
 
         awareness.setLocalStateField("typing", false)
-
-        const binding = new MonacoBinding(
-            yText,
-            editor.getModel(),
-            new Set([editor]),
-            awareness
-        )
+        awareness.setLocalStateField("activeFile", null)
 
         const updateParticipants = () => {
             const users = Array.from(
                 awareness.getStates().entries()
             )
-                .filter(([, state]) => (
+                .filter(([, state]) =>
                     typeof state.user?.name === "string" &&
                     state.user.name.trim().length > 0
-                ))
+                )
                 .map(([id, state]) => ({
                     id,
                     user: {
                         name: state.user.name.slice(0, 40),
                         color: getUserColor(id)
                     },
-                    typing: state.typing === true
+                    typing: state.typing === true,
+                    activeFile: state.activeFile || null
                 }))
 
             setParticipants(users)
-        }
-
-        const updateLanguage = () => {
-            const value = ySettings.get("language")
-
-            const nextLanguage = languages.some(
-                item => item.id === value
-            ) ? value : "javascript"
-
-            setLanguage(nextLanguage)
-
-            monaco.editor.setModelLanguage(
-                editor.getModel(),
-                nextLanguage
-            )
         }
 
         const handleConnect = () => {
@@ -116,114 +80,189 @@ function CodeEditor({ session, onLeave }) {
             setConnected(false)
         }
 
-        let typingTimer
-
-        const handleTyping = (update, origin) => {
-            if (origin !== binding) return
-
-            awareness.setLocalStateField("typing", true)
-
-            clearTimeout(typingTimer)
-
-            typingTimer = setTimeout(() => {
-                awareness.setLocalStateField("typing", false)
-            }, 1200)
-        }
+        const unsubscribe = fileSystem.subscribe(setEntries)
 
         awareness.on("change", updateParticipants)
 
-        ySettings.observe(updateLanguage)
-
-        ydoc.on("update", handleTyping)
-
         provider.socket.on("connect", handleConnect)
-
         provider.socket.on("disconnect", handleDisconnect)
 
         setConnected(provider.socket.connected)
 
+        setWorkspace({
+            ydoc,
+            fileSystem,
+            provider,
+            awareness
+        })
+
         updateParticipants()
-        updateLanguage()
 
         return () => {
-            clearTimeout(typingTimer)
+            unsubscribe()
 
             awareness.off("change", updateParticipants)
 
-            ySettings.unobserve(updateLanguage)
+            provider.socket.off("connect", handleConnect)
+            provider.socket.off("disconnect", handleDisconnect)
 
-            ydoc.off("update", handleTyping)
-
-            binding.destroy()
             provider.destroy()
             ydoc.destroy()
         }
-    }, [editor, session.roomId, session.name])
+    }, [session.roomId, session.name])
 
-    const changeLanguage = (value) => {
-        settings?.set("language", value)
+    useEffect(() => {
+        if (!workspace || !recoveryEnabled) return
+
+        const persistence = new IndexeddbPersistence(
+            `codesync:${session.roomId}`,
+            workspace.ydoc
+        )
+
+        return () => {
+            persistence.destroy()
+        }
+    }, [workspace, recoveryEnabled, session.roomId])
+
+    useEffect(() => {
+        const validIds = new Set(
+            entries
+                .filter(entry => entry.type === "file")
+                .map(entry => entry.id)
+        )
+
+        setOpenFiles(previous => {
+            const validFiles = previous.filter(
+                id => validIds.has(id)
+            )
+
+            return validFiles.length === previous.length
+                ? previous
+                : validFiles
+        })
+    }, [entries])
+
+    useEffect(() => {
+        if (
+            activeFile &&
+            !entries.some(entry =>
+                entry.id === activeFile &&
+                entry.type === "file"
+            )
+        ) {
+            setActiveFile(openFiles[0] || null)
+        }
+    }, [entries, activeFile, openFiles])
+
+    const openFile = (id) => {
+        const file = workspace?.fileSystem.getEntry(id)
+
+        if (!file || file.type !== "file") return
+
+        setOpenFiles(previous =>
+            previous.includes(id)
+                ? previous
+                : [...previous, id]
+        )
+
+        setActiveFile(id)
     }
 
-    const cursorStyles = participants
-        .filter(user => user.id !== localClientId)
-        .map(({ id, user }) => `
-            .yRemoteSelection-${id} {
-                background-color: ${user.color};
-                opacity: 0.25;
-            }
+    const closeFile = (id) => {
+        const index = openFiles.indexOf(id)
 
-            .yRemoteSelectionHead-${id} {
-                border-left: 2px solid ${user.color};
-                position: relative;
-                box-sizing: border-box;
-            }
+        const remaining = openFiles.filter(
+            fileId => fileId !== id
+        )
 
-            .yRemoteSelectionHead-${id}::after {
-                content: ${JSON.stringify(
-                    user.name.replace(/[^\p{L}\p{N} _.-]/gu, "")
-                )};
-                position: absolute;
-                top: -19px;
-                left: -2px;
-                padding: 2px 6px;
-                background-color: ${user.color};
-                color: #111827;
-                font-size: 11px;
-                font-weight: 600;
-                white-space: nowrap;
-                border-radius: 3px 3px 3px 0;
-                z-index: 100;
-            }
-        `).join("\n")
+        setOpenFiles(remaining)
 
-    const activeFile = languages.find(
-        item => item.id === language
-    )?.file
+        if (activeFile === id) {
+            setActiveFile(
+                remaining[Math.max(0, index - 1)] || null
+            )
+        }
+    }
+
+    const handleLeave = () => {
+        if (
+            entries.length &&
+            !window.confirm(
+                "Leave workspace? Download your project first if you want to keep a copy."
+            )
+        ) return
+
+        onLeave()
+    }
+
+    const currentFile = entries.find(
+        entry =>
+            entry.id === activeFile &&
+            entry.type === "file"
+    )
+
+    const tabs = openFiles
+        .map(id => entries.find(entry => entry.id === id))
+        .filter(Boolean)
+
+    if (!workspace) {
+        return (
+            <main className="h-screen bg-gray-950 text-white flex items-center justify-center">
+                <div className="flex items-center gap-3">
+                    <LoaderCircle className="animate-spin" />
+                    Initializing workspace...
+                </div>
+            </main>
+        )
+    }
 
     return (
         <main className="h-screen w-full bg-gray-950 flex gap-3 p-3 text-white">
-            <style>{cursorStyles}</style>
-
             <Sidebar
                 roomId={session.roomId}
                 participants={participants}
-                localClientId={localClientId}
-                onLeave={onLeave}
+                localClientId={workspace.awareness.clientID}
+                fileSystem={workspace.fileSystem}
+                entries={entries}
+                activeFile={activeFile}
+                onOpen={openFile}
+                onLeave={handleLeave}
             />
 
             <section className="flex-1 min-w-0 bg-[#1e1e1e] rounded-xl border border-gray-800 flex flex-col overflow-hidden">
                 <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                        <span className="text-sm text-gray-300">
-                            {activeFile}
-                        </span>
+                    <div className="flex items-center gap-3 min-w-0">
+                        <FileCode2
+                            size={18}
+                            className="text-indigo-400 shrink-0"
+                        />
 
-                        <span className="text-xs text-gray-500">
-                            Collaborative Editor
+                        <span className="text-sm text-gray-300 truncate">
+                            {currentFile
+                                ? currentFile.name
+                                : "Workspace"}
                         </span>
                     </div>
 
                     <div className="flex items-center gap-4">
+                        <button
+                            onClick={() =>
+                                setRecoveryEnabled(previous => !previous)
+                            }
+                            title="Enable or disable local browser recovery"
+                            className={`flex items-center gap-2 text-xs ${
+                                recoveryEnabled
+                                    ? "text-green-400"
+                                    : "text-gray-500"
+                            }`}
+                        >
+                            <ShieldCheck size={16} />
+
+                            Local Recovery: {
+                                recoveryEnabled ? "On" : "Off"
+                            }
+                        </button>
+
                         <div className="flex items-center gap-2 text-xs">
                             {connected ? (
                                 <>
@@ -231,6 +270,7 @@ function CodeEditor({ session, onLeave }) {
                                         size={16}
                                         className="text-green-400"
                                     />
+
                                     <span className="text-green-400">
                                         Connected
                                     </span>
@@ -241,67 +281,72 @@ function CodeEditor({ session, onLeave }) {
                                         size={16}
                                         className="text-red-400"
                                     />
+
                                     <span className="text-red-400">
                                         Disconnected
                                     </span>
                                 </>
                             )}
                         </div>
-
-                        <select
-                            value={language}
-                            disabled={!settings}
-                            onChange={e => changeLanguage(e.target.value)}
-                            className="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm outline-none"
-                        >
-                            {languages.map(item => (
-                                <option
-                                    key={item.id}
-                                    value={item.id}
-                                >
-                                    {item.name}
-                                </option>
-                            ))}
-                        </select>
                     </div>
                 </header>
 
+                <EditorTabs
+                    files={tabs}
+                    activeFile={activeFile}
+                    onOpen={openFile}
+                    onClose={closeFile}
+                />
+
                 <div className="flex-1 min-h-0">
-                    <Editor
-                        height="100%"
-                        defaultLanguage="javascript"
-                        theme="vs-dark"
-                        onMount={setEditor}
-                        options={{
-                            automaticLayout: true,
-                            fontSize: 15,
-                            fontFamily: "Consolas, monospace",
-                            minimap: {
-                                enabled: false
-                            },
-                            tabSize: 4,
-                            wordWrap: "on",
-                            smoothScrolling: true,
-                            cursorBlinking: "smooth",
-                            padding: {
-                                top: 20
-                            }
-                        }}
-                    />
+                    {currentFile ? (
+                        <CollaborativeEditor
+                            key={`${currentFile.id}:${currentFile.name}`}
+                            file={currentFile}
+                            fileSystem={workspace.fileSystem}
+                            awareness={workspace.awareness}
+                            participants={participants}
+                        />
+                    ) : (
+                        <div className="h-full flex flex-col items-center justify-center text-gray-500 gap-4">
+                            <FileCode2
+                                size={80}
+                                strokeWidth={1}
+                            />
+
+                            <h2 className="text-xl font-medium">
+                                Welcome to CodeSync
+                            </h2>
+
+                            <p className="text-sm">
+                                Create, open or import a file to start coding.
+                            </p>
+                        </div>
+                    )}
                 </div>
 
                 <footer className="bg-gray-900 border-t border-gray-800 px-4 py-2 flex items-center justify-between text-xs text-gray-400">
-                    <span>
-                        {participants.length} participant(s)
-                    </span>
+                    <div className="flex items-center gap-4">
+                        <span>
+                            {participants.length} participant(s)
+                        </span>
+
+                        <span>
+                            {entries.filter(
+                                entry => entry.type === "file"
+                            ).length} file(s)
+                        </span>
+                    </div>
 
                     <div className="flex items-center gap-4">
                         <span>UTF-8</span>
+
                         <span>Spaces: 4</span>
-                        <span>
-                            {languages.find(
-                                item => item.id === language
-                            )?.name}
+
+                        <span className="capitalize">
+                            {currentFile
+                                ? getLanguage(currentFile.name)
+                                : "No file selected"}
                         </span>
                     </div>
                 </footer>

@@ -36,7 +36,15 @@ button:disabled {
     border-radius: 8px;
 }
 
+::-webkit-scrollbar-thumb:hover {
+    background: #4b5563;
+}
+
 .yRemoteSelectionHead {
     position: relative;
     box-sizing: border-box;
+}
+
+::selection {
+    background-color: #6366f155;
 }
