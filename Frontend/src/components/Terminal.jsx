@@ -126,7 +126,7 @@ function Terminal({
                         )}
 
                         {error && (
-                            <pre className="text-red-400 whitespace-pre-wrap break-words">
+                            <pre className="text-red-400 whitespace-pre-wrap wrap-break-word">
                                 {error}
                             </pre>
                         )}
@@ -140,13 +140,13 @@ function Terminal({
                         {result && (
                             <>
                                 {result.stdout && (
-                                    <pre className="text-gray-200 whitespace-pre-wrap break-words">
+                                    <pre className="text-gray-200 whitespace-pre-wrap wrap-break-word">
                                         {result.stdout}
                                     </pre>
                                 )}
 
                                 {result.stderr && (
-                                    <pre className="text-red-400 whitespace-pre-wrap break-words mt-2">
+                                    <pre className="text-red-400 whitespace-pre-wrap wrap-break-word mt-2">
                                         {result.stderr}
                                     </pre>
                                 )}
