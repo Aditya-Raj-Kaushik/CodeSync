@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import * as Y from "yjs"
 import { IndexeddbPersistence } from "y-indexeddb"
 import {
@@ -6,14 +6,21 @@ import {
     WifiOff,
     FileCode2,
     ShieldCheck,
-    LoaderCircle
+    LoaderCircle,
+    Play,
+    Terminal as TerminalIcon
 } from "lucide-react"
 import { SocketIOProvider } from "../providers/SocketIOProvider"
 import { FileSystem } from "../services/fileSystem.service"
+import {
+    executeCode,
+    canExecute
+} from "../services/execution.service"
 import { getLanguage } from "../utils/languages"
 import Sidebar from "./Sidebar"
 import EditorTabs from "./EditorTabs"
 import CollaborativeEditor from "./CollaborativeEditor"
+import Terminal from "./Terminal"
 
 const getUserColor = (id) => {
     const hue = (id * 137.508) % 360
@@ -29,6 +36,14 @@ function CodeEditor({ session, onLeave }) {
     const [openFiles, setOpenFiles] = useState([])
     const [connected, setConnected] = useState(false)
     const [recoveryEnabled, setRecoveryEnabled] = useState(false)
+
+    const [terminalOpen, setTerminalOpen] = useState(false)
+    const [running, setRunning] = useState(false)
+    const [executionResult, setExecutionResult] = useState(null)
+    const [executionError, setExecutionError] = useState("")
+    const [stdin, setStdin] = useState("")
+
+    const executionLock = useRef(false)
 
     useEffect(() => {
         const ydoc = new Y.Doc()
@@ -150,7 +165,14 @@ function CodeEditor({ session, onLeave }) {
                 entry.type === "file"
             )
         ) {
-            setActiveFile(openFiles[0] || null)
+            const nextFile = openFiles.find(id =>
+                entries.some(entry =>
+                    entry.id === id &&
+                    entry.type === "file"
+                )
+            )
+
+            setActiveFile(nextFile || null)
         }
     }, [entries, activeFile, openFiles])
 
@@ -186,6 +208,13 @@ function CodeEditor({ session, onLeave }) {
 
     const handleLeave = () => {
         if (
+            running &&
+            !window.confirm(
+                "A program is currently running. Leave workspace anyway?"
+            )
+        ) return
+
+        if (
             entries.length &&
             !window.confirm(
                 "Leave workspace? Download your project first if you want to keep a copy."
@@ -195,14 +224,70 @@ function CodeEditor({ session, onLeave }) {
         onLeave()
     }
 
+    const handleRun = async () => {
+        if (
+            !workspace ||
+            !activeFile ||
+            executionLock.current
+        ) return
+
+        const file = workspace.fileSystem.getEntry(activeFile)
+
+        if (
+            !file ||
+            file.type !== "file" ||
+            !canExecute(file.name)
+        ) return
+
+        executionLock.current = true
+
+        setTerminalOpen(true)
+        setRunning(true)
+        setExecutionResult(null)
+        setExecutionError("")
+
+        try {
+            const result = await executeCode(
+                workspace.fileSystem,
+                activeFile,
+                stdin
+            )
+
+            setExecutionResult(result)
+        } catch (error) {
+            setExecutionError(
+                error.message || "Code execution failed"
+            )
+        } finally {
+            executionLock.current = false
+            setRunning(false)
+        }
+    }
+
+    const clearTerminal = () => {
+        if (running) return
+
+        setExecutionResult(null)
+        setExecutionError("")
+    }
+
     const currentFile = entries.find(
         entry =>
             entry.id === activeFile &&
             entry.type === "file"
     )
 
+    const runnable = currentFile
+        ? canExecute(currentFile.name)
+        : false
+
     const tabs = openFiles
-        .map(id => entries.find(entry => entry.id === id))
+        .map(id =>
+            entries.find(entry =>
+                entry.id === id &&
+                entry.type === "file"
+            )
+        )
         .filter(Boolean)
 
     if (!workspace) {
@@ -230,7 +315,7 @@ function CodeEditor({ session, onLeave }) {
             />
 
             <section className="flex-1 min-w-0 bg-[#1e1e1e] rounded-xl border border-gray-800 flex flex-col overflow-hidden">
-                <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between">
+                <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-3 min-w-0">
                         <FileCode2
                             size={18}
@@ -244,16 +329,56 @@ function CodeEditor({ session, onLeave }) {
                         </span>
                     </div>
 
-                    <div className="flex items-center gap-4">
+                    <div className="flex items-center gap-4 shrink-0">
+                        <button
+                            onClick={handleRun}
+                            disabled={!runnable || running}
+                            title={
+                                runnable
+                                    ? "Run current file"
+                                    : "Select a supported source file"
+                            }
+                            className="flex items-center gap-2 bg-green-600 hover:bg-green-500 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg px-3 py-2 text-xs font-medium transition-colors"
+                        >
+                            {running ? (
+                                <LoaderCircle
+                                    size={15}
+                                    className="animate-spin"
+                                />
+                            ) : (
+                                <Play size={15} />
+                            )}
+
+                            {running
+                                ? "Running..."
+                                : "Run Code"}
+                        </button>
+
+                        <button
+                            onClick={() =>
+                                setTerminalOpen(previous => !previous)
+                            }
+                            title="Toggle terminal"
+                            className={`transition-colors ${
+                                terminalOpen
+                                    ? "text-indigo-400"
+                                    : "text-gray-400 hover:text-white"
+                            }`}
+                        >
+                            <TerminalIcon size={19} />
+                        </button>
+
+                        <div className="w-px h-5 bg-gray-700" />
+
                         <button
                             onClick={() =>
                                 setRecoveryEnabled(previous => !previous)
                             }
                             title="Enable or disable local browser recovery"
-                            className={`flex items-center gap-2 text-xs ${
+                            className={`flex items-center gap-2 text-xs transition-colors ${
                                 recoveryEnabled
                                     ? "text-green-400"
-                                    : "text-gray-500"
+                                    : "text-gray-500 hover:text-gray-300"
                             }`}
                         >
                             <ShieldCheck size={16} />
@@ -262,6 +387,8 @@ function CodeEditor({ session, onLeave }) {
                                 recoveryEnabled ? "On" : "Off"
                             }
                         </button>
+
+                        <div className="w-px h-5 bg-gray-700" />
 
                         <div className="flex items-center gap-2 text-xs">
                             {connected ? (
@@ -298,7 +425,7 @@ function CodeEditor({ session, onLeave }) {
                     onClose={closeFile}
                 />
 
-                <div className="flex-1 min-h-0">
+                <div className="flex-1 min-h-0 overflow-hidden">
                     {currentFile ? (
                         <CollaborativeEditor
                             key={`${currentFile.id}:${currentFile.name}`}
@@ -321,9 +448,44 @@ function CodeEditor({ session, onLeave }) {
                             <p className="text-sm">
                                 Create, open or import a file to start coding.
                             </p>
+
+                            <div className="flex flex-wrap justify-center gap-2 mt-2">
+                                {[
+                                    "C",
+                                    "C++",
+                                    "Java",
+                                    "Python",
+                                    "JavaScript"
+                                ].map(language => (
+                                    <span
+                                        key={language}
+                                        className="px-3 py-1.5 bg-gray-800 border border-gray-700 rounded-md text-xs text-gray-400"
+                                    >
+                                        {language}
+                                    </span>
+                                ))}
+                            </div>
+
+                            <p className="text-xs text-gray-600">
+                                Supported execution languages
+                            </p>
                         </div>
                     )}
                 </div>
+
+                {terminalOpen && (
+                    <Terminal
+                        result={executionResult}
+                        running={running}
+                        error={executionError}
+                        stdin={stdin}
+                        setStdin={setStdin}
+                        onRun={handleRun}
+                        onClear={clearTerminal}
+                        onClose={() => setTerminalOpen(false)}
+                        canRun={runnable}
+                    />
+                )}
 
                 <footer className="bg-gray-900 border-t border-gray-800 px-4 py-2 flex items-center justify-between text-xs text-gray-400">
                     <div className="flex items-center gap-4">
@@ -336,9 +498,40 @@ function CodeEditor({ session, onLeave }) {
                                 entry => entry.type === "file"
                             ).length} file(s)
                         </span>
+
+                        <span>
+                            {entries.filter(
+                                entry => entry.type === "folder"
+                            ).length} folder(s)
+                        </span>
+
+                        {running && (
+                            <span className="flex items-center gap-2 text-yellow-400">
+                                <LoaderCircle
+                                    size={12}
+                                    className="animate-spin"
+                                />
+
+                                Executing
+                            </span>
+                        )}
                     </div>
 
                     <div className="flex items-center gap-4">
+                        <button
+                            onClick={() =>
+                                setTerminalOpen(previous => !previous)
+                            }
+                            className={`flex items-center gap-1.5 ${
+                                terminalOpen
+                                    ? "text-indigo-400"
+                                    : "hover:text-white"
+                            }`}
+                        >
+                            <TerminalIcon size={13} />
+                            Terminal
+                        </button>
+
                         <span>UTF-8</span>
 
                         <span>Spaces: 4</span>
