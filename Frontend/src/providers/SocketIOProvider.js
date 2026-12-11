@@ -1,5 +1,6 @@
 import { io } from "socket.io-client"
 import * as Y from "yjs"
+
 import {
     Awareness,
     applyAwarenessUpdate,
@@ -12,14 +13,25 @@ export class SocketIOProvider {
         this.ydoc = ydoc
         this.roomId = roomId
         this.awareness = new Awareness(ydoc)
+
         this.synced = false
+        this.lastError = null
 
         this.socket = io(url, {
-            autoConnect: false
+            autoConnect: false,
+            reconnection: true,
+            reconnectionAttempts: 10,
+            reconnectionDelay: 1000,
+            reconnectionDelayMax: 5000,
+            timeout: 10000
         })
 
         this.handleLocalUpdate = (update, origin) => {
-            if (origin === this || !this.synced) return
+            if (
+                origin === this ||
+                !this.synced ||
+                !this.socket.connected
+            ) return
 
             this.socket.emit("document-update", {
                 roomId: this.roomId,
@@ -31,15 +43,25 @@ export class SocketIOProvider {
             { added, updated, removed },
             origin
         ) => {
-            if (origin === this || !this.synced) return
+            if (
+                origin === this ||
+                !this.synced ||
+                !this.socket.connected
+            ) return
 
-            const clients = [...added, ...updated, ...removed]
-                .filter(id => id === this.awareness.clientID)
+            const clients = [
+                ...added,
+                ...updated,
+                ...removed
+            ].filter(
+                id => id === this.awareness.clientID
+            )
 
             if (!clients.length) return
 
             this.socket.emit("awareness-update", {
                 roomId: this.roomId,
+
                 update: encodeAwarenessUpdate(
                     this.awareness,
                     clients
@@ -49,14 +71,17 @@ export class SocketIOProvider {
 
         this.socket.on("connect", () => {
             this.synced = false
+            this.lastError = null
 
             this.socket.emit("join-room", {
                 roomId: this.roomId,
-                awarenessClientId: this.awareness.clientID
+
+                awarenessClientId:
+                    this.awareness.clientID
             })
         })
 
-        this.socket.on("sync-document", (update) => {
+        this.socket.on("sync-document", update => {
             Y.applyUpdate(
                 this.ydoc,
                 new Uint8Array(update),
@@ -67,19 +92,23 @@ export class SocketIOProvider {
 
             this.socket.emit("document-update", {
                 roomId: this.roomId,
-                update: Y.encodeStateAsUpdate(this.ydoc)
-            })
 
-            this.socket.emit("awareness-update", {
-                roomId: this.roomId,
-                update: encodeAwarenessUpdate(
-                    this.awareness,
-                    [this.awareness.clientID]
+                update: Y.encodeStateAsUpdate(
+                    this.ydoc
                 )
             })
+
+            const localState =
+                this.awareness.getLocalState()
+
+            if (localState) {
+                this.awareness.setLocalState({
+                    ...localState
+                })
+            }
         })
 
-        this.socket.on("document-update", (update) => {
+        this.socket.on("document-update", update => {
             Y.applyUpdate(
                 this.ydoc,
                 new Uint8Array(update),
@@ -87,11 +116,37 @@ export class SocketIOProvider {
             )
         })
 
-        this.socket.on("awareness-update", (update) => {
+        this.socket.on("awareness-update", update => {
             applyAwarenessUpdate(
                 this.awareness,
                 new Uint8Array(update),
                 this
+            )
+        })
+
+        this.socket.on(
+            "collaboration-error",
+            ({ message, fatal }) => {
+                this.lastError = message
+
+                console.error(
+                    "Collaboration error:",
+                    message
+                )
+
+                if (fatal) {
+                    this.synced = false
+                    this.socket.disconnect()
+                }
+            }
+        )
+
+        this.socket.on("connect_error", error => {
+            this.lastError = error.message
+
+            console.error(
+                "Connection failed:",
+                error.message
             )
         })
 
@@ -100,13 +155,21 @@ export class SocketIOProvider {
 
             removeAwarenessStates(
                 this.awareness,
-                Array.from(this.awareness.getStates().keys())
-                    .filter(id => id !== this.awareness.clientID),
+
+                Array.from(
+                    this.awareness.getStates().keys()
+                ).filter(
+                    id => id !== this.awareness.clientID
+                ),
+
                 this
             )
         })
 
-        this.ydoc.on("update", this.handleLocalUpdate)
+        this.ydoc.on(
+            "update",
+            this.handleLocalUpdate
+        )
 
         this.awareness.on(
             "update",
@@ -119,7 +182,9 @@ export class SocketIOProvider {
     destroy() {
         this.awareness.setLocalState(null)
 
-        this.socket.emit("leave-room")
+        if (this.socket.connected) {
+            this.socket.emit("leave-room")
+        }
 
         this.ydoc.off(
             "update",
@@ -133,6 +198,7 @@ export class SocketIOProvider {
 
         this.socket.removeAllListeners()
         this.socket.disconnect()
+
         this.awareness.destroy()
     }
 }
