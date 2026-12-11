@@ -8,6 +8,7 @@ import {
     ShieldCheck,
     LoaderCircle,
     Play,
+    LogOut,
     Terminal as TerminalIcon
 } from "lucide-react"
 import { SocketIOProvider } from "../providers/SocketIOProvider"
@@ -21,6 +22,7 @@ import Sidebar from "./Sidebar"
 import EditorTabs from "./EditorTabs"
 import CollaborativeEditor from "./CollaborativeEditor"
 import Terminal from "./Terminal"
+import ConfirmModal from "./modals/ConfirmModal"
 
 const getUserColor = (id) => {
     const hue = (id * 137.508) % 360
@@ -42,6 +44,8 @@ function CodeEditor({ session, onLeave }) {
     const [executionResult, setExecutionResult] = useState(null)
     const [executionError, setExecutionError] = useState("")
     const [stdin, setStdin] = useState("")
+
+    const [leaveModalOpen, setLeaveModalOpen] = useState(false)
 
     const executionLock = useRef(false)
 
@@ -207,21 +211,12 @@ function CodeEditor({ session, onLeave }) {
     }
 
     const handleLeave = () => {
-        if (
-            running &&
-            !window.confirm(
-                "A program is currently running. Leave workspace anyway?"
-            )
-        ) return
+        if (!entries.length && !running) {
+            onLeave()
+            return
+        }
 
-        if (
-            entries.length &&
-            !window.confirm(
-                "Leave workspace? Download your project first if you want to keep a copy."
-            )
-        ) return
-
-        onLeave()
+        setLeaveModalOpen(true)
     }
 
     const handleRun = async () => {
@@ -544,6 +539,22 @@ function CodeEditor({ session, onLeave }) {
                     </div>
                 </footer>
             </section>
+
+            <ConfirmModal
+                open={leaveModalOpen}
+                title="Leave Workspace?"
+                description={
+                    running
+                        ? "A program is currently running. Make sure you have downloaded your project before leaving."
+                        : "Make sure you have downloaded your project before leaving. Workspace data is not permanently stored on the server."
+                }
+                icon={LogOut}
+                confirmText="Leave Workspace"
+                cancelText="Stay Here"
+                variant="warning"
+                onConfirm={onLeave}
+                onClose={() => setLeaveModalOpen(false)}
+            />
         </main>
     )
 }

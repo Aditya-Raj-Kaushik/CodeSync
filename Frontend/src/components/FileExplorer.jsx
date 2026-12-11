@@ -2,9 +2,14 @@ import { useState } from "react"
 import {
     FilePlus,
     FolderPlus,
-    FolderTree
+    FolderOpen,
+    FileCode2,
+    Pencil,
+    Trash2
 } from "lucide-react"
 import FileTree from "./FileTree"
+import InputModal from "./modals/InputModal"
+import ConfirmModal from "./modals/ConfirmModal"
 
 function FileExplorer({
     fileSystem,
@@ -12,127 +17,218 @@ function FileExplorer({
     activeFile,
     onOpen
 }) {
-    const [error, setError] = useState("")
+    const [dialog, setDialog] = useState(null)
 
-    const createEntry = (type, parentId = null) => {
-        const name = window.prompt(
-            type === "file"
-                ? "Enter file name"
-                : "Enter folder name"
-        )
+    const closeDialog = () => {
+        setDialog(null)
+    }
 
-        if (!name) return
+    const handleCreate = (type, parentId = null) => {
+        setDialog({
+            action: "create",
+            type,
+            parentId
+        })
+    }
 
-        try {
-            setError("")
+    const handleRename = (id) => {
+        const entry = fileSystem.getEntry(id)
 
-            if (type === "file") {
-                const id = fileSystem.createFile(name, parentId)
-                onOpen(id)
+        if (!entry) return
+
+        setDialog({
+            action: "rename",
+            type: entry.type,
+            id: entry.id,
+            name: entry.name
+        })
+    }
+
+    const handleDelete = (id) => {
+        const entry = fileSystem.getEntry(id)
+
+        if (!entry) return
+
+        setDialog({
+            action: "delete",
+            type: entry.type,
+            id: entry.id,
+            name: entry.name
+        })
+    }
+
+    const submitName = (name) => {
+        if (!dialog) return
+
+        if (dialog.action === "create") {
+            if (dialog.type === "folder") {
+                fileSystem.createFolder(
+                    name,
+                    dialog.parentId
+                )
             } else {
-                fileSystem.createFolder(name, parentId)
+                const id = fileSystem.createFile(
+                    name,
+                    dialog.parentId
+                )
+
+                onOpen(id)
             }
-        } catch (error) {
-            setError(error.message)
+        }
+
+        if (dialog.action === "rename") {
+            fileSystem.rename(dialog.id, name)
         }
     }
 
-    const renameEntry = (id) => {
-        const entry = fileSystem.getEntry(id)
+    const confirmDelete = () => {
+        if (!dialog) return
 
-        if (!entry) return
-
-        const name = window.prompt(
-            "Enter new name",
-            entry.name
-        )
-
-        if (!name) return
-
-        try {
-            setError("")
-            fileSystem.rename(id, name)
-        } catch (error) {
-            setError(error.message)
-        }
+        fileSystem.remove(dialog.id)
     }
 
-    const deleteEntry = (id) => {
-        const entry = fileSystem.getEntry(id)
+    const isFolder = dialog?.type === "folder"
+    const isRename = dialog?.action === "rename"
 
-        if (!entry) return
-
-        const confirmed = window.confirm(
-            `Delete ${entry.name}${
-                entry.type === "folder"
-                    ? " and all its contents"
-                    : ""
-            }?`
-        )
-
-        if (!confirmed) return
-
-        try {
-            setError("")
-            fileSystem.remove(id)
-        } catch (error) {
-            setError(error.message)
-        }
-    }
+    const entryLabel = isFolder ? "Folder" : "File"
 
     return (
-        <section className="flex flex-col min-h-0">
-            <div className="flex items-center justify-between px-3 py-3">
+        <div className="flex flex-col min-h-0 flex-1">
+            <header className="flex items-center justify-between px-3 py-3">
                 <div className="flex items-center gap-2">
-                    <FolderTree size={16} />
+                    <FolderOpen
+                        size={16}
+                        className="text-indigo-400"
+                    />
 
-                    <span className="text-xs font-semibold uppercase tracking-wider">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-gray-400">
                         Explorer
                     </span>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2">
                     <button
+                        onClick={() => handleCreate("file")}
                         title="New file"
-                        onClick={() => createEntry("file")}
-                        className="text-gray-400 hover:text-white"
+                        aria-label="New file"
+                        className="p-1.5 rounded-md text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
                     >
                         <FilePlus size={17} />
                     </button>
 
                     <button
+                        onClick={() => handleCreate("folder")}
                         title="New folder"
-                        onClick={() => createEntry("folder")}
-                        className="text-gray-400 hover:text-white"
+                        aria-label="New folder"
+                        className="p-1.5 rounded-md text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
                     >
                         <FolderPlus size={17} />
                     </button>
                 </div>
-            </div>
+            </header>
 
-            {error && (
-                <p className="px-3 pb-2 text-xs text-red-400">
-                    {error}
-                </p>
-            )}
-
-            <div className="overflow-y-auto px-1">
-                {entries.length === 0 ? (
-                    <div className="p-4 text-center text-gray-500 text-xs">
-                        Create a file or folder to get started.
-                    </div>
-                ) : (
+            <div className="flex-1 min-h-0 overflow-y-auto">
+                {entries.length ? (
                     <FileTree
                         entries={entries}
+                        parentId={null}
+                        depth={0}
                         activeFile={activeFile}
                         onOpen={onOpen}
-                        onCreate={createEntry}
-                        onRename={renameEntry}
-                        onDelete={deleteEntry}
+                        onCreate={handleCreate}
+                        onRename={handleRename}
+                        onDelete={handleDelete}
                     />
+                ) : (
+                    <div className="flex flex-col items-center justify-center gap-3 px-4 py-10 text-center">
+                        <FolderOpen
+                            size={38}
+                            strokeWidth={1}
+                            className="text-gray-700"
+                        />
+
+                        <p className="text-sm text-gray-500">
+                            Your workspace is empty
+                        </p>
+
+                        <p className="text-xs text-gray-600">
+                            Create a file or import a project to get started.
+                        </p>
+
+                        <button
+                            onClick={() => handleCreate("file")}
+                            className="flex items-center gap-2 px-3 py-2 mt-1 rounded-lg bg-indigo-600/10 border border-indigo-500/20 text-indigo-400 hover:bg-indigo-600/20 text-xs transition-colors"
+                        >
+                            <FilePlus size={14} />
+                            Create File
+                        </button>
+                    </div>
                 )}
             </div>
-        </section>
+
+            {dialog && (
+                dialog.action === "delete" ? (
+                    <ConfirmModal
+                        open={true}
+                        title={`Delete ${entryLabel}`}
+                        description={
+                            isFolder
+                                ? `Are you sure you want to delete "${dialog.name}" and all its contents? This will affect everyone in the workspace.`
+                                : `Are you sure you want to delete "${dialog.name}"? This will affect everyone in the workspace.`
+                        }
+                        icon={Trash2}
+                        confirmText={`Delete ${entryLabel}`}
+                        variant="danger"
+                        onConfirm={confirmDelete}
+                        onClose={closeDialog}
+                    />
+                ) : (
+                    <InputModal
+                        open={true}
+                        title={
+                            isRename
+                                ? `Rename ${entryLabel}`
+                                : `Create New ${entryLabel}`
+                        }
+                        description={
+                            isRename
+                                ? `Choose a new name for "${dialog.name}".`
+                                : `Add a new ${entryLabel.toLowerCase()} to your workspace.`
+                        }
+                        icon={
+                            isRename
+                                ? Pencil
+                                : isFolder
+                                    ? FolderPlus
+                                    : FileCode2
+                        }
+                        label={`${entryLabel} name`}
+                        placeholder={
+                            isFolder
+                                ? "src"
+                                : "Main.java"
+                        }
+                        initialValue={
+                            isRename
+                                ? dialog.name
+                                : ""
+                        }
+                        helperText={
+                            isFolder
+                                ? "Enter a name for your folder."
+                                : "Include the file extension, e.g. .java, .cpp, .py"
+                        }
+                        confirmText={
+                            isRename
+                                ? "Rename"
+                                : `Create ${entryLabel}`
+                        }
+                        onConfirm={submitName}
+                        onClose={closeDialog}
+                    />
+                )
+            )}
+        </div>
     )
 }
 

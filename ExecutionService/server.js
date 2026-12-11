@@ -2,7 +2,7 @@ import express from "express"
 import cors from "cors"
 import dotenv from "dotenv"
 import helmet from "helmet"
-import rateLimit from "express-rate-limit"
+import { rateLimit } from "express-rate-limit"
 import executionRoutes from "./routes/execution.routes.js"
 
 dotenv.config()
