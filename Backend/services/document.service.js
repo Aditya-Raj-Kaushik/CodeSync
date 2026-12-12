@@ -1,22 +1,62 @@
 import * as Y from "yjs"
 import { Awareness } from "y-protocols/awareness"
 import { limits } from "../config/limits.js"
+import {
+    saveRedisDocument,
+    loadRedisDocument,
+    refreshRedisDocument,
+    deleteRedisDocument
+} from "./redisDocument.service.js"
 
 const documents = new Map()
+const loadingRooms = new Map()
+const pendingWrites = new Map()
 
 let cleanupTimer = null
 
-export const getDocument = (roomId) => {
+const queueWrite = (roomId, operation) => {
+    const previous =
+        pendingWrites.get(roomId) || Promise.resolve()
+
+    const current = previous
+        .catch(() => {})
+        .then(operation)
+
+    pendingWrites.set(roomId, current)
+
+    current
+        .catch(error => {
+            console.error(
+                `Redis operation failed for ${roomId}:`,
+                error.message
+            )
+        })
+        .finally(() => {
+            if (pendingWrites.get(roomId) === current) {
+                pendingWrites.delete(roomId)
+            }
+        })
+
+    return current
+}
+
+const persistDocument = room => {
+    return queueWrite(room.roomId, () => {
+        return saveRedisDocument(room.roomId, room.doc)
+    })
+}
+
+export const getDocument = roomId => {
     return documents.get(roomId) || null
 }
 
-export const createDocument = (roomId) => {
-    if (documents.has(roomId)) {
-        return documents.get(roomId)
-    }
+export const createDocument = roomId => {
+    const existing = getDocument(roomId)
+
+    if (existing) return existing
 
     if (documents.size >= limits.maxRooms) {
-        throw new Error("Maximum workspace capacity reached")
+        throw new Error("Maximum workspace limit reached")
     }
 
     const doc = new Y.Doc()
@@ -44,6 +84,61 @@ export const createDocument = (roomId) => {
     return room
 }
 
+export const restoreDocument = async roomId => {
+    const existing = getDocument(roomId)
+
+    if (existing) return existing
+
+    if (loadingRooms.has(roomId)) {
+        return loadingRooms.get(roomId)
+    }
+
+    const loading = (async () => {
+        const pending = pendingWrites.get(roomId)
+
+        if (pending) {
+            await pending.catch(() => {})
+        }
+
+        const update = await loadRedisDocument(roomId)
+
+        const room = createDocument(roomId)
+
+        if (update) {
+            try {
+                Y.applyUpdate(room.doc, update)
+
+                room.documentSize =
+                    Y.encodeStateAsUpdate(room.doc).byteLength
+
+                if (room.documentSize > limits.maxDocumentSize) {
+                    throw new Error("Stored document exceeds size limit")
+                }
+
+                console.log(
+                    `Workspace restored from Redis: ${roomId}`
+                )
+            } catch (error) {
+                room.awareness.destroy()
+                room.doc.destroy()
+                documents.delete(roomId)
+
+                throw error
+            }
+        }
+
+        return room
+    })()
+
+    loadingRooms.set(roomId, loading)
+
+    try {
+        return await loading
+    } finally {
+        loadingRooms.delete(roomId)
+    }
+}
+
 export const joinDocument = (
     roomId,
     socketId,
@@ -55,15 +150,12 @@ export const joinDocument = (
         room.participants.size >= limits.maxParticipants &&
         !room.participants.has(socketId)
     ) {
-        throw new Error("Workspace is full")
+        throw new Error("Workspace participant limit reached")
     }
 
-    for (const [id, registeredClientId] of room.participants) {
-        if (
-            id !== socketId &&
-            registeredClientId === clientId
-        ) {
-            throw new Error("Client ID is already connected")
+    for (const [id, existingClientId] of room.participants) {
+        if (id !== socketId && existingClientId === clientId) {
+            throw new Error("Duplicate awareness client ID")
         }
     }
 
@@ -71,6 +163,8 @@ export const joinDocument = (
 
     room.lastActivity = Date.now()
     room.emptySince = null
+
+    persistDocument(room).catch(() => {})
 
     return room
 }
@@ -85,10 +179,12 @@ export const leaveDocument = (roomId, socketId) => {
 
     if (room.participants.size === 0) {
         room.emptySince = Date.now()
+
+        persistDocument(room).catch(() => {})
     }
 }
 
-export const touchDocument = (roomId) => {
+export const touchDocument = roomId => {
     const room = getDocument(roomId)
 
     if (room) {
@@ -113,12 +209,13 @@ export const applyDocumentUpdate = (roomId, update) => {
 
         Y.applyUpdate(candidate, update)
 
-        const size = Y.encodeStateAsUpdate(
-            candidate
-        ).byteLength
+        const size =
+            Y.encodeStateAsUpdate(candidate).byteLength
 
         if (size > limits.maxDocumentSize) {
-            throw new Error("Workspace document size limit exceeded")
+            throw new Error(
+                "Workspace document size limit exceeded"
+            )
         }
 
         Y.applyUpdate(room.doc, update)
@@ -126,13 +223,15 @@ export const applyDocumentUpdate = (roomId, update) => {
         room.documentSize = size
         room.lastActivity = Date.now()
 
+        persistDocument(room).catch(() => {})
+
         return room
     } finally {
         candidate.destroy()
     }
 }
 
-export const destroyDocument = (roomId) => {
+export const destroyDocument = roomId => {
     const room = getDocument(roomId)
 
     if (!room) return false
@@ -141,11 +240,17 @@ export const destroyDocument = (roomId) => {
         return false
     }
 
-    room.awareness.destroy()
-    room.doc.destroy()
-    room.participants.clear()
-
     documents.delete(roomId)
+
+    queueWrite(roomId, async () => {
+        try {
+            await deleteRedisDocument(roomId)
+        } finally {
+            room.awareness.destroy()
+            room.doc.destroy()
+            room.participants.clear()
+        }
+    }).catch(() => {})
 
     console.log(`Workspace destroyed: ${roomId}`)
 
@@ -158,8 +263,15 @@ export const cleanupDocuments = () => {
     let removed = 0
 
     for (const [roomId, room] of documents) {
+        if (room.participants.size > 0) {
+            if (!pendingWrites.has(roomId)) {
+                persistDocument(room).catch(() => {})
+            }
+
+            continue
+        }
+
         if (
-            room.participants.size === 0 &&
             room.emptySince !== null &&
             now - room.emptySince >= limits.roomTTL
         ) {
@@ -197,7 +309,9 @@ export const stopDocumentCleanup = () => {
     cleanupTimer = null
 }
 
-export const getDocuments = () => documents
+export const getDocuments = () => {
+    return documents
+}
 
 export const getDocumentStats = () => {
     let activeRooms = 0
@@ -206,14 +320,14 @@ export const getDocumentStats = () => {
     let documentBytes = 0
 
     for (const room of documents.values()) {
-        participants += room.participants.size
-        documentBytes += room.documentSize
-
         if (room.participants.size > 0) {
             activeRooms++
         } else {
             inactiveRooms++
         }
+
+        participants += room.participants.size
+        documentBytes += room.documentSize
     }
 
     return {
@@ -225,9 +339,13 @@ export const getDocumentStats = () => {
     }
 }
 
-export const destroyAllDocuments = () => {
-    stopDocumentCleanup()
+export const flushDocumentWrites = async () => {
+    await Promise.allSettled(
+        Array.from(pendingWrites.values())
+    )
+}
 
+export const destroyAllDocuments = () => {
     for (const room of documents.values()) {
         room.awareness.destroy()
         room.doc.destroy()

@@ -1,16 +1,20 @@
-import * as Y from "yjs"
 import {
     applyAwarenessUpdate,
     encodeAwarenessUpdate,
     removeAwarenessStates
 } from "y-protocols/awareness"
 
+import * as Y from "yjs"
+
+import { limits } from "../config/limits.js"
+
 import {
     getDocument,
     joinDocument,
     leaveDocument,
     touchDocument,
-    applyDocumentUpdate
+    applyDocumentUpdate,
+    restoreDocument
 } from "../services/document.service.js"
 
 import {
@@ -24,29 +28,26 @@ import {
     SocketRateLimiter
 } from "../middleware/socketRateLimit.js"
 
-import { limits } from "../config/limits.js"
-
-export const initializeCollaboration = (io) => {
+export const initializeCollaboration = io => {
     io.use((socket, next) => {
-        if (
-            io.engine.clientsCount > limits.maxConnections
-        ) {
+        if (io.engine.clientsCount > limits.maxConnections) {
             return next(
-                new Error("Server connection capacity reached")
+                new Error("Maximum connection limit reached")
             )
         }
 
         next()
     })
 
-    io.on("connection", (socket) => {
+    io.on("connection", socket => {
         let currentRoom = null
-        let clientId = null
+        let currentClientId = null
         let joining = false
 
         const limiter = new SocketRateLimiter()
 
-        console.log(`Connected: ${socket.id}`)
+        const getSocketRoom = roomId =>
+            `workspace:${roomId}`
 
         const emitError = (message, fatal = false) => {
             socket.emit("collaboration-error", {
@@ -59,39 +60,41 @@ export const initializeCollaboration = (io) => {
             if (!currentRoom) return
 
             const roomId = currentRoom
+            const clientId = currentClientId
             const room = getDocument(roomId)
 
-            if (room && clientId !== null) {
-                if (room.awareness.getStates().has(clientId)) {
+            currentRoom = null
+            currentClientId = null
+
+            if (room) {
+                if (clientId !== null) {
                     removeAwarenessStates(
                         room.awareness,
                         [clientId],
                         socket.id
                     )
 
-                    socket.to(roomId).emit(
-                        "awareness-update",
-                        encodeAwarenessUpdate(
-                            room.awareness,
-                            [clientId]
-                        )
+                    const update = encodeAwarenessUpdate(
+                        room.awareness,
+                        [clientId]
                     )
+
+                    socket
+                        .to(getSocketRoom(roomId))
+                        .emit("awareness-update", update)
                 }
 
                 leaveDocument(roomId, socket.id)
             }
 
-            socket.leave(roomId)
-
-            currentRoom = null
-            clientId = null
+            socket.leave(getSocketRoom(roomId))
 
             console.log(
-                `${socket.id} left ${roomId}`
+                `Socket ${socket.id} left workspace ${roomId}`
             )
         }
 
-        socket.use(([event], next) => {
+        socket.use((packet, next) => {
             if (
                 !limiter.allow(
                     "events",
@@ -100,7 +103,7 @@ export const initializeCollaboration = (io) => {
                 )
             ) {
                 emitError(
-                    "Event rate limit exceeded",
+                    "Socket event rate limit exceeded",
                     true
                 )
 
@@ -112,41 +115,42 @@ export const initializeCollaboration = (io) => {
             next()
         })
 
-        socket.on("join-room", async (data) => {
+        socket.on("join-room", async data => {
             if (joining) return
-
-            if (
-                !limiter.allow(
-                    "join-room",
-                    limits.maxJoinEventsPerMinute,
-                    60000
-                )
-            ) {
-                return emitError(
-                    "Too many workspace join requests",
-                    true
-                )
-            }
-
-            const {
-                roomId,
-                awarenessClientId
-            } = data || {}
-
-            if (
-                !isValidRoomId(roomId) ||
-                !isValidClientId(awarenessClientId)
-            ) {
-                return emitError(
-                    "Invalid workspace or client ID",
-                    true
-                )
-            }
 
             joining = true
 
             try {
+                if (
+                    !limiter.allow(
+                        "join",
+                        limits.maxJoinEventsPerMinute,
+                        60000
+                    )
+                ) {
+                    throw new Error(
+                        "Workspace join rate limit exceeded"
+                    )
+                }
+
+                const {
+                    roomId,
+                    awarenessClientId
+                } = data || {}
+
+                if (!isValidRoomId(roomId)) {
+                    throw new Error("Invalid workspace ID")
+                }
+
+                if (!isValidClientId(awarenessClientId)) {
+                    throw new Error("Invalid awareness client ID")
+                }
+
                 leaveRoom()
+
+                await restoreDocument(roomId)
+
+                if (!socket.connected) return
 
                 const room = joinDocument(
                     roomId,
@@ -155,9 +159,9 @@ export const initializeCollaboration = (io) => {
                 )
 
                 currentRoom = roomId
-                clientId = awarenessClientId
+                currentClientId = awarenessClientId
 
-                await socket.join(roomId)
+                await socket.join(getSocketRoom(roomId))
 
                 if (!socket.connected) {
                     leaveRoom()
@@ -173,7 +177,7 @@ export const initializeCollaboration = (io) => {
                     room.awareness.getStates().keys()
                 )
 
-                if (awarenessClients.length) {
+                if (awarenessClients.length > 0) {
                     socket.emit(
                         "awareness-update",
                         encodeAwarenessUpdate(
@@ -184,124 +188,94 @@ export const initializeCollaboration = (io) => {
                 }
 
                 console.log(
-                    `${socket.id} joined ${roomId}`
+                    `Socket ${socket.id} joined workspace ${roomId}`
                 )
             } catch (error) {
                 leaveRoom()
 
-                emitError(
-                    error.message || "Unable to join workspace",
-                    true
-                )
+                emitError(error.message, true)
             } finally {
                 joining = false
             }
         })
 
-        socket.on("document-update", (data) => {
-            const { roomId, update } = data || {}
-
-            if (
-                joining ||
-                !currentRoom ||
-                currentRoom !== roomId
-            ) {
-                return emitError(
-                    "Invalid workspace access",
-                    true
-                )
-            }
-
-            if (
-                !isValidUpdate(
-                    update,
-                    limits.maxUpdateSize
-                )
-            ) {
-                return emitError(
-                    "Invalid or oversized document update",
-                    true
-                )
-            }
-
+        socket.on("document-update", data => {
             try {
+                const { roomId, update } = data || {}
+
+                if (!currentRoom || currentRoom !== roomId) {
+                    throw new Error("Invalid workspace")
+                }
+
+                if (
+                    !isValidUpdate(
+                        update,
+                        limits.maxUpdateSize
+                    )
+                ) {
+                    throw new Error("Invalid document update")
+                }
+
                 applyDocumentUpdate(
                     roomId,
-                    update
+                    new Uint8Array(update)
                 )
 
-                socket.to(roomId).emit(
-                    "document-update",
-                    update
-                )
+                socket
+                    .to(getSocketRoom(roomId))
+                    .emit("document-update", update)
             } catch (error) {
-                console.error(
-                    "Document update failed:",
-                    error.message
-                )
-
-                emitError(
-                    error.message || "Document update failed",
-                    true
-                )
+                emitError(error.message, true)
             }
         })
 
-        socket.on("awareness-update", (data) => {
-            const { roomId, update } = data || {}
-
-            if (
-                joining ||
-                !currentRoom ||
-                currentRoom !== roomId
-            ) {
-                return
-            }
-
-            if (
-                !isValidUpdate(
-                    update,
-                    limits.maxAwarenessSize
-                )
-            ) {
-                return emitError(
-                    "Invalid awareness update"
-                )
-            }
-
-            if (
-                !validateAwarenessUpdate(
-                    update,
-                    clientId
-                )
-            ) {
-                return emitError(
-                    "Invalid awareness identity"
-                )
-            }
-
+        socket.on("awareness-update", data => {
             try {
+                const { roomId, update } = data || {}
+
+                if (!currentRoom || currentRoom !== roomId) {
+                    throw new Error("Invalid workspace")
+                }
+
+                if (
+                    !isValidUpdate(
+                        update,
+                        limits.maxAwarenessSize
+                    )
+                ) {
+                    throw new Error("Invalid awareness update")
+                }
+
                 const room = getDocument(roomId)
 
-                if (!room) return
+                if (!room) {
+                    throw new Error("Workspace does not exist")
+                }
+
+                const awarenessUpdate = new Uint8Array(update)
+
+                const valid = validateAwarenessUpdate(
+                    awarenessUpdate,
+                    currentClientId
+                )
+
+                if (valid === false) {
+                    throw new Error("Invalid awareness state")
+                }
 
                 applyAwarenessUpdate(
                     room.awareness,
-                    update,
+                    awarenessUpdate,
                     socket.id
                 )
 
                 touchDocument(roomId)
 
-                socket.to(roomId).emit(
-                    "awareness-update",
-                    update
-                )
+                socket
+                    .to(getSocketRoom(roomId))
+                    .emit("awareness-update", awarenessUpdate)
             } catch (error) {
-                console.error(
-                    "Awareness update failed:",
-                    error.message
-                )
+                emitError(error.message)
             }
         })
 
@@ -309,19 +283,14 @@ export const initializeCollaboration = (io) => {
 
         socket.on("disconnecting", leaveRoom)
 
-        socket.on("disconnect", (reason) => {
+        socket.on("disconnect", () => {
             limiter.clear()
 
             console.log(
-                `Disconnected: ${socket.id} (${reason})`
+                `Socket disconnected: ${socket.id}`
             )
         })
 
-        socket.on("error", error => {
-            console.error(
-                `Socket error: ${socket.id}`,
-                error.message
-            )
-        })
+        console.log(`Socket connected: ${socket.id}`)
     })
 }

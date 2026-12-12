@@ -3,9 +3,17 @@ import cors from "cors"
 import helmet from "helmet"
 import "dotenv/config"
 
-import { rateLimit } from "express-rate-limit"
 import { createServer } from "node:http"
 import { Server } from "socket.io"
+import { rateLimit } from "express-rate-limit"
+
+import { limits } from "./config/limits.js"
+
+import {
+    connectRedis,
+    disconnectRedis,
+    isRedisHealthy
+} from "./config/redis.js"
 
 import {
     initializeCollaboration
@@ -14,21 +22,18 @@ import {
 import {
     startDocumentCleanup,
     stopDocumentCleanup,
+    getDocumentStats,
     destroyAllDocuments,
-    getDocumentStats
+    flushDocumentWrites
 } from "./services/document.service.js"
 
-import { limits } from "./config/limits.js"
-
 const app = express()
+const server = createServer(app)
 
 const PORT = Number(process.env.PORT || 3000)
 
 const CLIENT_URL =
-    process.env.CLIENT_URL ||
-    "http://localhost:5173"
-
-const server = createServer(app)
+    process.env.CLIENT_URL || "http://localhost:5173"
 
 let shuttingDown = false
 
@@ -36,64 +41,65 @@ app.disable("x-powered-by")
 
 app.use(helmet())
 
-app.use(cors({
-    origin: CLIENT_URL,
-    methods: ["GET", "POST"]
-}))
+app.use(
+    cors({
+        origin: CLIENT_URL,
+        methods: ["GET", "POST"]
+    })
+)
 
-app.use(express.json({
-    limit: "32kb"
-}))
+app.use(express.json({ limit: "32kb" }))
 
-app.use(rateLimit({
-    windowMs: 60000,
-    limit: 100,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: {
-        success: false,
-        message: "Too many requests"
-    }
-}))
+app.use(
+    rateLimit({
+        windowMs: 60000,
+        limit: 100,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: {
+            success: false,
+            message: "Too many requests"
+        }
+    })
+)
 
 const io = new Server(server, {
     cors: {
         origin: CLIENT_URL,
         methods: ["GET", "POST"]
     },
-
     allowRequest: (req, callback) => {
-        const origin = req.headers.origin
-
-        callback(
-            null,
+        const allowed =
+            req.headers.origin === CLIENT_URL &&
             !shuttingDown &&
-            origin === CLIENT_URL
-        )
+            isRedisHealthy()
+
+        callback(null, allowed)
     },
-
-    maxHttpBufferSize:
-        limits.maxUpdateSize + 65536,
-
+    maxHttpBufferSize: limits.maxUpdateSize + 65536,
     pingInterval: 25000,
     pingTimeout: 20000,
-
     perMessageDeflate: false,
-
     httpCompression: false
 })
 
 initializeCollaboration(io)
 
-startDocumentCleanup()
-
 app.get("/health", (req, res) => {
-    res.status(shuttingDown ? 503 : 200).json({
-        success: !shuttingDown,
+    const healthy =
+        !shuttingDown && isRedisHealthy()
+
+    res.status(healthy ? 200 : 503).json({
+        success: healthy,
         service: "CodeSync Collaboration Service",
         status: shuttingDown
             ? "shutting-down"
-            : "healthy",
+            : healthy
+                ? "healthy"
+                : "degraded",
+        redis: isRedisHealthy()
+            ? "connected"
+            : "disconnected",
         uptime: Math.floor(process.uptime()),
         timestamp: new Date().toISOString()
     })
@@ -107,22 +113,20 @@ app.get("/stats", (req, res) => {
 
     res.json({
         success: true,
-
-        rooms: getDocumentStats(),
-
-        connections: {
-            active: io.engine.clientsCount,
-            maximum: limits.maxConnections
-        },
-
+        service: "CodeSync Collaboration Service",
+        ...getDocumentStats(),
+        connections: io.engine.clientsCount,
+        redis: isRedisHealthy()
+            ? "connected"
+            : "disconnected",
         memory: {
-            rssMB: toMB(memory.rss),
-            heapUsedMB: toMB(memory.heapUsed),
-            heapTotalMB: toMB(memory.heapTotal),
-            externalMB: toMB(memory.external)
+            rss: toMB(memory.rss),
+            heapTotal: toMB(memory.heapTotal),
+            heapUsed: toMB(memory.heapUsed),
+            external: toMB(memory.external)
         },
-
-        uptime: Math.floor(process.uptime())
+        uptime: Math.floor(process.uptime()),
+        timestamp: new Date().toISOString()
     })
 })
 
@@ -133,7 +137,20 @@ app.use((req, res) => {
     })
 })
 
-const shutdown = (signal) => {
+app.use((error, req, res, next) => {
+    console.error(error.message)
+
+    if (res.headersSent) {
+        return next(error)
+    }
+
+    res.status(error.status || 500).json({
+        success: false,
+        message: "Request failed"
+    })
+})
+
+const shutdown = signal => {
     if (shuttingDown) return
 
     shuttingDown = true
@@ -150,37 +167,67 @@ const shutdown = (signal) => {
 
     forceShutdown.unref()
 
-    io.close(() => {
-        destroyAllDocuments()
+    io.close(async () => {
+        try {
+            await flushDocumentWrites()
 
-        clearTimeout(forceShutdown)
+            destroyAllDocuments()
 
-        console.log(
-            "Collaboration Service stopped"
-        )
+            await disconnectRedis()
 
-        process.exit(0)
+            clearTimeout(forceShutdown)
+
+            console.log(
+                "Collaboration Service stopped"
+            )
+
+            process.exit(0)
+        } catch (error) {
+            console.error(error.message)
+
+            process.exit(1)
+        }
     })
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"))
+process.once("SIGINT", () => shutdown("SIGINT"))
+process.once("SIGTERM", () => shutdown("SIGTERM"))
 
-process.on("SIGTERM", () => shutdown("SIGTERM"))
+const startServer = async () => {
+    try {
+        await connectRedis()
 
-server.listen(PORT, "127.0.0.1", () => {
-    console.log(
-        `Collaboration Service running on port ${PORT}`
-    )
+        startDocumentCleanup()
 
-    console.log(
-        `Room expiration: ${limits.roomTTL / 60000} minutes`
-    )
+        server.listen(PORT, "127.0.0.1", () => {
+            console.log(
+                `Collaboration Service running on port ${PORT}`
+            )
 
-    console.log(
-        `Maximum rooms: ${limits.maxRooms}`
-    )
+            console.log(
+                `Room expiration: ${limits.roomTTL / 60000} minutes`
+            )
 
-    console.log(
-        `Maximum connections: ${limits.maxConnections}`
-    )
-})
+            console.log(
+                `Maximum rooms: ${limits.maxRooms}`
+            )
+
+            console.log(
+                `Maximum participants: ${limits.maxParticipants}`
+            )
+
+            console.log(
+                `Maximum connections: ${limits.maxConnections}`
+            )
+        })
+    } catch (error) {
+        console.error(
+            "Server startup failed:",
+            error.message
+        )
+
+        process.exit(1)
+    }
+}
+
+startServer()
