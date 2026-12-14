@@ -1,15 +1,13 @@
-import {
-    applyAwarenessUpdate,
-    encodeAwarenessUpdate,
-    removeAwarenessStates
-} from "y-protocols/awareness"
-
-import * as Y from "yjs"
+import * as decoding from "lib0/decoding"
+import * as encoding from "lib0/encoding"
 
 import { limits } from "../config/limits.js"
 
 import {
-    getDocument,
+    isRedisHealthy
+} from "../config/redis.js"
+
+import {
     joinDocument,
     leaveDocument,
     touchDocument,
@@ -27,6 +25,27 @@ import {
 import {
     SocketRateLimiter
 } from "../middleware/socketRateLimit.js"
+
+const getSocketRoom = roomId =>
+    `workspace:${roomId}`
+
+const createRemovalUpdate = update => {
+    const decoder = decoding.createDecoder(update)
+
+    decoding.readVarUint(decoder)
+
+    const clientId = decoding.readVarUint(decoder)
+    const clock = decoding.readVarUint(decoder)
+
+    const encoder = encoding.createEncoder()
+
+    encoding.writeVarUint(encoder, 1)
+    encoding.writeVarUint(encoder, clientId)
+    encoding.writeVarUint(encoder, clock)
+    encoding.writeVarString(encoder, "null")
+
+    return encoding.toUint8Array(encoder)
+}
 
 export const initializeCollaboration = io => {
     io.use((socket, next) => {
@@ -46,8 +65,8 @@ export const initializeCollaboration = io => {
 
         const limiter = new SocketRateLimiter()
 
-        const getSocketRoom = roomId =>
-            `workspace:${roomId}`
+        socket.data.instance =
+            process.env.PORT || "3000"
 
         const emitError = (message, fatal = false) => {
             socket.emit("collaboration-error", {
@@ -60,37 +79,37 @@ export const initializeCollaboration = io => {
             if (!currentRoom) return
 
             const roomId = currentRoom
-            const clientId = currentClientId
-            const room = getDocument(roomId)
+            const roomName = getSocketRoom(roomId)
 
             currentRoom = null
             currentClientId = null
 
-            if (room) {
-                if (clientId !== null) {
-                    removeAwarenessStates(
-                        room.awareness,
-                        [clientId],
-                        socket.id
+            if (socket.data.awarenessUpdate) {
+                const update = new Uint8Array(
+                    Buffer.from(
+                        socket.data.awarenessUpdate,
+                        "base64"
                     )
+                )
 
-                    const update = encodeAwarenessUpdate(
-                        room.awareness,
-                        [clientId]
+                socket
+                    .to(roomName)
+                    .emit(
+                        "awareness-update",
+                        createRemovalUpdate(update)
                     )
-
-                    socket
-                        .to(getSocketRoom(roomId))
-                        .emit("awareness-update", update)
-                }
-
-                leaveDocument(roomId, socket.id)
             }
 
-            socket.leave(getSocketRoom(roomId))
+            delete socket.data.awarenessUpdate
+            delete socket.data.awarenessClientId
+            delete socket.data.roomId
+
+            leaveDocument(roomId, socket.id)
+
+            socket.leave(roomName)
 
             console.log(
-                `Socket ${socket.id} left workspace ${roomId}`
+                `Socket ${socket.id} left ${roomId}`
             )
         }
 
@@ -121,6 +140,10 @@ export const initializeCollaboration = io => {
             joining = true
 
             try {
+                if (!isRedisHealthy()) {
+                    throw new Error("Redis unavailable")
+                }
+
                 if (
                     !limiter.allow(
                         "join",
@@ -128,9 +151,7 @@ export const initializeCollaboration = io => {
                         60000
                     )
                 ) {
-                    throw new Error(
-                        "Workspace join rate limit exceeded"
-                    )
+                    throw new Error("Join rate limit exceeded")
                 }
 
                 const {
@@ -148,11 +169,30 @@ export const initializeCollaboration = io => {
 
                 leaveRoom()
 
-                await restoreDocument(roomId)
+                const roomName = getSocketRoom(roomId)
+
+                const participants = await io
+                    .in(roomName)
+                    .fetchSockets()
+
+                if (
+                    participants.length >= limits.maxParticipants
+                ) {
+                    throw new Error("Workspace participant limit reached")
+                }
+
+                if (
+                    participants.some(participant =>
+                        participant.data.awarenessClientId ===
+                        awarenessClientId
+                    )
+                ) {
+                    throw new Error("Duplicate awareness client ID")
+                }
 
                 if (!socket.connected) return
 
-                const room = joinDocument(
+                joinDocument(
                     roomId,
                     socket.id,
                     awarenessClientId
@@ -161,34 +201,52 @@ export const initializeCollaboration = io => {
                 currentRoom = roomId
                 currentClientId = awarenessClientId
 
-                await socket.join(getSocketRoom(roomId))
+                socket.data.roomId = roomId
+                socket.data.awarenessClientId = awarenessClientId
+
+                await socket.join(roomName)
 
                 if (!socket.connected) {
                     leaveRoom()
                     return
                 }
 
-                socket.emit(
-                    "sync-document",
-                    Y.encodeStateAsUpdate(room.doc)
-                )
+                const update = await restoreDocument(roomId)
 
-                const awarenessClients = Array.from(
-                    room.awareness.getStates().keys()
-                )
+                if (
+                    !socket.connected ||
+                    currentRoom !== roomId
+                ) {
+                    return
+                }
 
-                if (awarenessClients.length > 0) {
-                    socket.emit(
-                        "awareness-update",
-                        encodeAwarenessUpdate(
-                            room.awareness,
-                            awarenessClients
+                socket.emit("sync-document", update)
+
+                const activeParticipants = await io
+                    .in(roomName)
+                    .fetchSockets()
+
+                for (const participant of activeParticipants) {
+                    if (participant.id === socket.id) continue
+
+                    const awareness =
+                        participant.data.awarenessUpdate
+
+                    if (awareness) {
+                        socket.emit(
+                            "awareness-update",
+                            new Uint8Array(
+                                Buffer.from(
+                                    awareness,
+                                    "base64"
+                                )
+                            )
                         )
-                    )
+                    }
                 }
 
                 console.log(
-                    `Socket ${socket.id} joined workspace ${roomId}`
+                    `Socket ${socket.id} joined ${roomId} on instance ${socket.data.instance}`
                 )
             } catch (error) {
                 leaveRoom()
@@ -199,12 +257,16 @@ export const initializeCollaboration = io => {
             }
         })
 
-        socket.on("document-update", data => {
+        socket.on("document-update", async data => {
             try {
                 const { roomId, update } = data || {}
 
                 if (!currentRoom || currentRoom !== roomId) {
                     throw new Error("Invalid workspace")
+                }
+
+                if (!isRedisHealthy()) {
+                    throw new Error("Redis unavailable")
                 }
 
                 if (
@@ -216,13 +278,12 @@ export const initializeCollaboration = io => {
                     throw new Error("Invalid document update")
                 }
 
-                applyDocumentUpdate(
+                await applyDocumentUpdate(
                     roomId,
                     new Uint8Array(update)
                 )
 
-                socket
-                    .to(getSocketRoom(roomId))
+                io.to(getSocketRoom(roomId))
                     .emit("document-update", update)
             } catch (error) {
                 emitError(error.message, true)
@@ -246,13 +307,8 @@ export const initializeCollaboration = io => {
                     throw new Error("Invalid awareness update")
                 }
 
-                const room = getDocument(roomId)
-
-                if (!room) {
-                    throw new Error("Workspace does not exist")
-                }
-
-                const awarenessUpdate = new Uint8Array(update)
+                const awarenessUpdate =
+                    new Uint8Array(update)
 
                 const valid = validateAwarenessUpdate(
                     awarenessUpdate,
@@ -263,17 +319,18 @@ export const initializeCollaboration = io => {
                     throw new Error("Invalid awareness state")
                 }
 
-                applyAwarenessUpdate(
-                    room.awareness,
-                    awarenessUpdate,
-                    socket.id
-                )
+                socket.data.awarenessUpdate =
+                    Buffer.from(awarenessUpdate)
+                        .toString("base64")
 
                 touchDocument(roomId)
 
                 socket
                     .to(getSocketRoom(roomId))
-                    .emit("awareness-update", awarenessUpdate)
+                    .emit(
+                        "awareness-update",
+                        awarenessUpdate
+                    )
             } catch (error) {
                 emitError(error.message)
             }
@@ -291,6 +348,8 @@ export const initializeCollaboration = io => {
             )
         })
 
-        console.log(`Socket connected: ${socket.id}`)
+        console.log(
+            `Socket ${socket.id} connected to instance ${socket.data.instance}`
+        )
     })
 }

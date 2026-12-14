@@ -9,21 +9,21 @@ import { rateLimit } from "express-rate-limit"
 import { createProxyMiddleware } from "http-proxy-middleware"
 
 import { requestId } from "./middleware/requestId.js"
-import healthRoutes from "./routes/health.routes.js"
+
+import healthRoutes, {
+    collaborationUrls,
+    getNextCollaborationTarget,
+    startHealthChecks,
+    stopHealthChecks
+} from "./routes/health.routes.js"
 
 const app = express()
-
 const server = createServer(app)
 
 const PORT = Number(process.env.PORT || 4000)
 
 const CLIENT_URL =
-    process.env.CLIENT_URL ||
-    "http://localhost:5173"
-
-const COLLABORATION_URL =
-    process.env.COLLABORATION_URL ||
-    "http://127.0.0.1:3000"
+    process.env.CLIENT_URL || "http://localhost:5173"
 
 const EXECUTION_URL =
     process.env.EXECUTION_URL ||
@@ -31,6 +31,8 @@ const EXECUTION_URL =
 
 const PROXY_TIMEOUT =
     Number(process.env.PROXY_TIMEOUT || 60000)
+
+const activeSockets = new Set()
 
 app.disable("x-powered-by")
 
@@ -44,11 +46,16 @@ app.use(cors({
 
 app.use(requestId)
 
-morgan.token("request-id", req => req.requestId)
+morgan.token(
+    "request-id",
+    req => req.requestId
+)
 
-app.use(morgan(
-    ":request-id :method :url :status :response-time ms"
-))
+app.use(
+    morgan(
+        ":request-id :method :url :status :response-time ms"
+    )
+)
 
 const apiLimiter = rateLimit({
     windowMs: 60000,
@@ -74,13 +81,14 @@ const executionLimiter = rateLimit({
 
 const handleProxyError = (error, req, res) => {
     console.error(
-        `Proxy error: ${req.url}`,
+        "Proxy error:",
         error.message
     )
 
     if (typeof res.writeHead === "function") {
         if (res.headersSent) {
             res.destroy()
+
             return
         }
 
@@ -98,31 +106,27 @@ const handleProxyError = (error, req, res) => {
     }
 }
 
-const collaborationProxy = createProxyMiddleware({
-    target: COLLABORATION_URL,
-
-    pathFilter: "/socket.io",
-
-    changeOrigin: true,
-
-    proxyTimeout: PROXY_TIMEOUT,
-
-    on: {
-        error: handleProxyError
-    }
-})
+const collaborationProxies = new Map(
+    collaborationUrls.map(url => [
+        url,
+        createProxyMiddleware({
+            target: url,
+            changeOrigin: true,
+            pathFilter: "/socket.io",
+            proxyTimeout: PROXY_TIMEOUT,
+            on: {
+                error: handleProxyError
+            }
+        })
+    ])
+)
 
 const executionProxy = createProxyMiddleware({
     target: EXECUTION_URL,
-
     pathFilter: "/api/execution",
-
     changeOrigin: true,
-
     proxyTimeout: PROXY_TIMEOUT,
-
     timeout: PROXY_TIMEOUT,
-
     on: {
         error: handleProxyError
     }
@@ -141,8 +145,6 @@ app.use((req, res, next) => {
     next()
 })
 
-app.use(collaborationProxy)
-
 app.use(executionProxy)
 
 server.on("upgrade", (req, socket, head) => {
@@ -156,19 +158,40 @@ server.on("upgrade", (req, socket, head) => {
         !pathname.startsWith("/socket.io/")
     ) {
         socket.destroy()
+
         return
     }
 
     if (req.headers.origin !== CLIENT_URL) {
         socket.destroy()
+
         return
     }
 
-    collaborationProxy.upgrade(
-        req,
-        socket,
-        head
+    const target = getNextCollaborationTarget()
+
+    if (!target) {
+        socket.end(
+            "HTTP/1.1 503 Service Unavailable\r\n" +
+            "Connection: close\r\n\r\n"
+        )
+
+        return
+    }
+
+    const proxy = collaborationProxies.get(target)
+
+    activeSockets.add(socket)
+
+    socket.once("close", () => {
+        activeSockets.delete(socket)
+    })
+
+    console.log(
+        `WebSocket connection routed to ${target}`
     )
+
+    proxy.upgrade(req, socket, head)
 })
 
 app.use((req, res) => {
@@ -182,9 +205,7 @@ app.use((req, res) => {
 app.use((error, req, res, next) => {
     console.error(error.message)
 
-    if (res.headersSent) {
-        return next(error)
-    }
+    if (res.headersSent) return next(error)
 
     res.status(500).json({
         success: false,
@@ -193,8 +214,14 @@ app.use((error, req, res, next) => {
     })
 })
 
-const shutdown = (signal) => {
-    console.log(`${signal} received. Shutting down...`)
+const shutdown = signal => {
+    console.log(`${signal} received`)
+
+    stopHealthChecks()
+
+    for (const socket of activeSockets) {
+        socket.destroy()
+    }
 
     const timer = setTimeout(() => {
         process.exit(1)
@@ -204,22 +231,42 @@ const shutdown = (signal) => {
 
     server.close(() => {
         clearTimeout(timer)
+
         process.exit(0)
     })
 }
 
 process.once("SIGINT", () => shutdown("SIGINT"))
-
 process.once("SIGTERM", () => shutdown("SIGTERM"))
 
-server.listen(PORT, "127.0.0.1", () => {
-    console.log(`API Gateway running on port ${PORT}`)
+const startServer = async () => {
+    try {
+        await startHealthChecks()
 
-    console.log(
-        `Collaboration Service: ${COLLABORATION_URL}`
-    )
+        server.listen(PORT, "127.0.0.1", () => {
+            console.log(
+                `API Gateway running on port ${PORT}`
+            )
 
-    console.log(
-        `Execution Service: ${EXECUTION_URL}`
-    )
-})
+            console.log(
+                "Round-robin load balancing enabled"
+            )
+
+            collaborationUrls.forEach(url => {
+                console.log(
+                    `Collaboration instance: ${url}`
+                )
+            })
+
+            console.log(
+                `Execution Service: ${EXECUTION_URL}`
+            )
+        })
+    } catch (error) {
+        console.error(error.message)
+
+        process.exit(1)
+    }
+}
+
+startServer()

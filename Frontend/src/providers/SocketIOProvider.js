@@ -13,11 +13,11 @@ export class SocketIOProvider {
         this.ydoc = ydoc
         this.roomId = roomId
         this.awareness = new Awareness(ydoc)
-
         this.synced = false
         this.lastError = null
 
         this.socket = io(url, {
+            transports: ["websocket"],
             autoConnect: false,
             reconnection: true,
             reconnectionAttempts: 10,
@@ -31,7 +31,9 @@ export class SocketIOProvider {
                 origin === this ||
                 !this.synced ||
                 !this.socket.connected
-            ) return
+            ) {
+                return
+            }
 
             this.socket.emit("document-update", {
                 roomId: this.roomId,
@@ -47,7 +49,9 @@ export class SocketIOProvider {
                 origin === this ||
                 !this.synced ||
                 !this.socket.connected
-            ) return
+            ) {
+                return
+            }
 
             const clients = [
                 ...added,
@@ -61,7 +65,6 @@ export class SocketIOProvider {
 
             this.socket.emit("awareness-update", {
                 roomId: this.roomId,
-
                 update: encodeAwarenessUpdate(
                     this.awareness,
                     clients
@@ -75,36 +78,51 @@ export class SocketIOProvider {
 
             this.socket.emit("join-room", {
                 roomId: this.roomId,
-
-                awarenessClientId:
-                    this.awareness.clientID
+                awarenessClientId: this.awareness.clientID
             })
         })
 
         this.socket.on("sync-document", update => {
-            Y.applyUpdate(
-                this.ydoc,
-                new Uint8Array(update),
-                this
-            )
+            const serverDoc = new Y.Doc()
 
-            this.synced = true
-
-            this.socket.emit("document-update", {
-                roomId: this.roomId,
-
-                update: Y.encodeStateAsUpdate(
-                    this.ydoc
+            try {
+                Y.applyUpdate(
+                    serverDoc,
+                    new Uint8Array(update)
                 )
-            })
 
-            const localState =
-                this.awareness.getLocalState()
+                const stateVector =
+                    Y.encodeStateVector(serverDoc)
 
-            if (localState) {
-                this.awareness.setLocalState({
-                    ...localState
+                Y.applyUpdate(
+                    this.ydoc,
+                    new Uint8Array(update),
+                    this
+                )
+
+                const missingUpdate =
+                    Y.encodeStateAsUpdate(
+                        this.ydoc,
+                        stateVector
+                    )
+
+                this.synced = true
+
+                this.socket.emit("document-update", {
+                    roomId: this.roomId,
+                    update: missingUpdate
                 })
+
+                const localState =
+                    this.awareness.getLocalState()
+
+                if (localState) {
+                    this.awareness.setLocalState({
+                        ...localState
+                    })
+                }
+            } finally {
+                serverDoc.destroy()
             }
         })
 
@@ -136,6 +154,7 @@ export class SocketIOProvider {
 
                 if (fatal) {
                     this.synced = false
+
                     this.socket.disconnect()
                 }
             }
@@ -155,13 +174,11 @@ export class SocketIOProvider {
 
             removeAwarenessStates(
                 this.awareness,
-
                 Array.from(
                     this.awareness.getStates().keys()
                 ).filter(
                     id => id !== this.awareness.clientID
                 ),
-
                 this
             )
         })
@@ -197,6 +214,7 @@ export class SocketIOProvider {
         )
 
         this.socket.removeAllListeners()
+
         this.socket.disconnect()
 
         this.awareness.destroy()

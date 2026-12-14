@@ -12,6 +12,7 @@ import { limits } from "./config/limits.js"
 import {
     connectRedis,
     disconnectRedis,
+    initializeRedisAdapter,
     isRedisHealthy
 } from "./config/redis.js"
 
@@ -41,49 +42,43 @@ app.disable("x-powered-by")
 
 app.use(helmet())
 
-app.use(
-    cors({
-        origin: CLIENT_URL,
-        methods: ["GET", "POST"]
-    })
-)
+app.use(cors({
+    origin: CLIENT_URL,
+    methods: ["GET", "POST"]
+}))
 
 app.use(express.json({ limit: "32kb" }))
 
-app.use(
-    rateLimit({
-        windowMs: 60000,
-        limit: 100,
-        standardHeaders: true,
-        legacyHeaders: false,
-        message: {
-            success: false,
-            message: "Too many requests"
-        }
-    })
-)
+app.use(rateLimit({
+    windowMs: 60000,
+    limit: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: "Too many requests"
+    }
+}))
 
 const io = new Server(server, {
+    transports: ["websocket"],
     cors: {
         origin: CLIENT_URL,
         methods: ["GET", "POST"]
     },
     allowRequest: (req, callback) => {
-        const allowed =
+        callback(
+            null,
             req.headers.origin === CLIENT_URL &&
             !shuttingDown &&
             isRedisHealthy()
-
-        callback(null, allowed)
+        )
     },
     maxHttpBufferSize: limits.maxUpdateSize + 65536,
     pingInterval: 25000,
     pingTimeout: 20000,
-    perMessageDeflate: false,
-    httpCompression: false
+    perMessageDeflate: false
 })
-
-initializeCollaboration(io)
 
 app.get("/health", (req, res) => {
     const healthy =
@@ -92,11 +87,8 @@ app.get("/health", (req, res) => {
     res.status(healthy ? 200 : 503).json({
         success: healthy,
         service: "CodeSync Collaboration Service",
-        status: shuttingDown
-            ? "shutting-down"
-            : healthy
-                ? "healthy"
-                : "degraded",
+        instance: PORT,
+        status: healthy ? "healthy" : "degraded",
         redis: isRedisHealthy()
             ? "connected"
             : "disconnected",
@@ -114,6 +106,7 @@ app.get("/stats", (req, res) => {
     res.json({
         success: true,
         service: "CodeSync Collaboration Service",
+        instance: PORT,
         ...getDocumentStats(),
         connections: io.engine.clientsCount,
         redis: isRedisHealthy()
@@ -140,9 +133,7 @@ app.use((req, res) => {
 app.use((error, req, res, next) => {
     console.error(error.message)
 
-    if (res.headersSent) {
-        return next(error)
-    }
+    if (res.headersSent) return next(error)
 
     res.status(error.status || 500).json({
         success: false,
@@ -155,17 +146,15 @@ const shutdown = signal => {
 
     shuttingDown = true
 
-    console.log(
-        `${signal} received. Shutting down...`
-    )
+    console.log(`${signal} received`)
 
     stopDocumentCleanup()
 
-    const forceShutdown = setTimeout(() => {
+    const timer = setTimeout(() => {
         process.exit(1)
     }, 10000)
 
-    forceShutdown.unref()
+    timer.unref()
 
     io.close(async () => {
         try {
@@ -175,11 +164,7 @@ const shutdown = signal => {
 
             await disconnectRedis()
 
-            clearTimeout(forceShutdown)
-
-            console.log(
-                "Collaboration Service stopped"
-            )
+            clearTimeout(timer)
 
             process.exit(0)
         } catch (error) {
@@ -197,32 +182,24 @@ const startServer = async () => {
     try {
         await connectRedis()
 
+        initializeRedisAdapter(io)
+
+        initializeCollaboration(io)
+
         startDocumentCleanup()
 
         server.listen(PORT, "127.0.0.1", () => {
             console.log(
-                `Collaboration Service running on port ${PORT}`
+                `Collaboration instance running on port ${PORT}`
             )
 
             console.log(
-                `Room expiration: ${limits.roomTTL / 60000} minutes`
-            )
-
-            console.log(
-                `Maximum rooms: ${limits.maxRooms}`
-            )
-
-            console.log(
-                `Maximum participants: ${limits.maxParticipants}`
-            )
-
-            console.log(
-                `Maximum connections: ${limits.maxConnections}`
+                "Distributed collaboration enabled"
             )
         })
     } catch (error) {
         console.error(
-            "Server startup failed:",
+            "Startup failed:",
             error.message
         )
 

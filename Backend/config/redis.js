@@ -1,10 +1,11 @@
 import "dotenv/config"
 import { createClient } from "redis"
+import { createAdapter } from "@socket.io/redis-adapter"
 
 const REDIS_URL =
     process.env.REDIS_URL || "redis://127.0.0.1:6379"
 
-export const redisClient = createClient({
+const options = {
     url: REDIS_URL,
     disableOfflineQueue: true,
     socket: {
@@ -12,36 +13,62 @@ export const redisClient = createClient({
         reconnectStrategy: retries =>
             Math.min(retries * 200, 3000)
     }
-})
+}
 
-redisClient.on("error", error => {
-    console.error("Redis error:", error.message)
-})
+export const redisClient = createClient(options)
 
-redisClient.on("connect", () => {
-    console.log("Connecting to Redis...")
-})
+export const transactionClient = redisClient.duplicate()
+export const publisher = redisClient.duplicate()
+export const subscriber = redisClient.duplicate()
 
-redisClient.on("ready", () => {
-    console.log("Redis connected successfully")
-})
+const clients = [
+    redisClient,
+    transactionClient,
+    publisher,
+    subscriber
+]
 
-redisClient.on("reconnecting", () => {
-    console.log("Reconnecting to Redis...")
+clients.forEach((client, index) => {
+    client.on("error", error => {
+        console.error(
+            `Redis connection ${index}:`,
+            error.message
+        )
+    })
 })
 
 export const connectRedis = async () => {
-    if (!redisClient.isOpen) {
-        await redisClient.connect()
-    }
+    await Promise.all(
+        clients.map(client =>
+            client.isOpen
+                ? Promise.resolve()
+                : client.connect()
+        )
+    )
+
+    console.log("All Redis connections established")
+}
+
+export const initializeRedisAdapter = io => {
+    io.adapter(
+        createAdapter(publisher, subscriber, {
+            requestsTimeout: 5000,
+            publishOnSpecificResponseChannel: true
+        })
+    )
+
+    console.log("Socket.IO Redis adapter initialized")
 }
 
 export const disconnectRedis = async () => {
-    if (redisClient.isOpen) {
-        await redisClient.close()
-    }
+    await Promise.allSettled(
+        clients.map(client =>
+            client.isOpen
+                ? client.close()
+                : Promise.resolve()
+        )
+    )
 }
 
-export const isRedisHealthy = () => {
-    return redisClient.isReady
-}
+export const isRedisHealthy = () =>
+    clients.every(client => client.isReady)
