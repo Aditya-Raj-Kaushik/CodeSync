@@ -22,6 +22,9 @@ const server = createServer(app)
 
 const PORT = Number(process.env.PORT || 4000)
 
+const HOST =
+    process.env.HOST || "127.0.0.1"
+
 const CLIENT_URL =
     process.env.CLIENT_URL || "http://localhost:5173"
 
@@ -33,6 +36,8 @@ const PROXY_TIMEOUT =
     Number(process.env.PROXY_TIMEOUT || 60000)
 
 const activeSockets = new Set()
+
+let shuttingDown = false
 
 app.disable("x-powered-by")
 
@@ -135,6 +140,17 @@ const executionProxy = createProxyMiddleware({
 app.use("/health", apiLimiter, healthRoutes)
 
 app.use((req, res, next) => {
+    if (shuttingDown) {
+        return res.status(503).json({
+            success: false,
+            message: "Gateway is shutting down"
+        })
+    }
+
+    next()
+})
+
+app.use((req, res, next) => {
     if (
         req.path === "/api/execution" ||
         req.path.startsWith("/api/execution/")
@@ -148,6 +164,12 @@ app.use((req, res, next) => {
 app.use(executionProxy)
 
 server.on("upgrade", (req, socket, head) => {
+    if (shuttingDown) {
+        socket.destroy()
+
+        return
+    }
+
     const pathname = new URL(
         req.url,
         "http://localhost"
@@ -215,6 +237,10 @@ app.use((error, req, res, next) => {
 })
 
 const shutdown = signal => {
+    if (shuttingDown) return
+
+    shuttingDown = true
+
     console.log(`${signal} received`)
 
     stopHealthChecks()
@@ -243,9 +269,9 @@ const startServer = async () => {
     try {
         await startHealthChecks()
 
-        server.listen(PORT, "127.0.0.1", () => {
+        server.listen(PORT, HOST, () => {
             console.log(
-                `API Gateway running on port ${PORT}`
+                `API Gateway running on ${HOST}:${PORT}`
             )
 
             console.log(
