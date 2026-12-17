@@ -33,8 +33,14 @@ const server = createServer(app)
 
 const PORT = Number(process.env.PORT || 3000)
 
+const HOST =
+    process.env.HOST || "127.0.0.1"
+
 const CLIENT_URL =
     process.env.CLIENT_URL || "http://localhost:5173"
+
+const INSTANCE_ID =
+    process.env.HOSTNAME || `collaboration-${PORT}`
 
 let shuttingDown = false
 
@@ -87,7 +93,8 @@ app.get("/health", (req, res) => {
     res.status(healthy ? 200 : 503).json({
         success: healthy,
         service: "CodeSync Collaboration Service",
-        instance: PORT,
+        instance: INSTANCE_ID,
+        port: PORT,
         status: healthy ? "healthy" : "degraded",
         redis: isRedisHealthy()
             ? "connected"
@@ -106,7 +113,8 @@ app.get("/stats", (req, res) => {
     res.json({
         success: true,
         service: "CodeSync Collaboration Service",
-        instance: PORT,
+        instance: INSTANCE_ID,
+        port: PORT,
         ...getDocumentStats(),
         connections: io.engine.clientsCount,
         redis: isRedisHealthy()
@@ -188,9 +196,13 @@ const startServer = async () => {
 
         startDocumentCleanup()
 
-        server.listen(PORT, "127.0.0.1", () => {
+        server.listen(PORT, HOST, () => {
             console.log(
-                `Collaboration instance running on port ${PORT}`
+                `Collaboration instance: ${INSTANCE_ID}`
+            )
+
+            console.log(
+                `Server running on ${HOST}:${PORT}`
             )
 
             console.log(
